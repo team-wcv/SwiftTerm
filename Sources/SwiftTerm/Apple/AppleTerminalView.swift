@@ -1814,7 +1814,6 @@ extension TerminalView {
         // Clear to transparent — not fill — so a translucent background is preserved.
         context.clear(dirtyRect)
         context.saveGState()
-        defer { context.restoreGState() }
         context.translateBy(x: 0, y: scrollInset)
         #endif
 
@@ -2235,8 +2234,8 @@ extension TerminalView {
         }
         
 #if os(macOS)
-        // Fills gaps at the end with the default terminal background
-        let box = CGRect (x: 0, y: 0, width: bounds.width, height: bounds.height.truncatingRemainder(dividingBy: cellHeight))
+        context.restoreGState()
+        let box = CGRect(x: 0, y: 0, width: bounds.width, height: bottomMarginHeight)
         if dirtyRect.intersects(box) {
             effectiveNativeBackgroundColor.setFill()
             context.fill ([box])
@@ -2499,6 +2498,17 @@ extension TerminalView {
     }
     #endif
 
+    #if os(macOS)
+    var bottomMarginHeight: CGFloat {
+        let height = cellDimension.height
+        guard scrollInset > 0 else { return bounds.height.truncatingRemainder(dividingBy: height) }
+        // A partially visible row can cover some or all of the usual bottom gap.
+        let buffer = terminal.displayBuffer
+        let rows = buffer.lines.count - buffer.yDisp
+        return max(0, bounds.height + scrollInset - CGFloat(rows) * height)
+    }
+    #endif
+
     func updateCursorPosition()
     {
         guard let caretView else { return }
@@ -2507,7 +2517,14 @@ extension TerminalView {
         let buffer = terminal.displayBuffer
         let vy = buffer.yBase + buffer.y
         
-        if vy >= buffer.yDisp + buffer.rows {
+        #if os(macOS)
+        let top = frame.height + scrollInset - CGFloat(vy - buffer.yDisp) * cellDimension.height
+        let visible = top > 0 && top - cellDimension.height < bounds.height &&
+            (scrollInset > 0 || vy < buffer.yDisp + buffer.rows)
+        #else
+        let visible = vy < buffer.yDisp + buffer.rows
+        #endif
+        if !visible {
             caretView.removeFromSuperview()
             return
         } else if terminal.cursorHidden == false && caretView.superview != self {

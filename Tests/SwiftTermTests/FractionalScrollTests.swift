@@ -28,6 +28,26 @@ struct FractionalScrollTests {
         #expect(!view.terminal.userScrolling)
     }
 
+    @Test func partialLastRowKeepsCaretAndOnlyUncoveredMargin() {
+        let view = makeView()
+        let height = view.cellDimension.height
+        view.setFrameSize(CGSize(width: 320, height: 8 * height + 4))
+        view.feed(text: "\u{1b}[?25h\u{1b}[8;1H")
+        view.updateCursorPosition()
+        #expect(view.bottomMarginHeight == 4)
+        #expect(view.caretView.superview === view)
+        let bottom = view.caretView.frame.minY
+        view.scrollByPoints(2)
+        #expect(view.bottomMarginHeight == 2)
+        #expect(view.caretView.superview === view)
+        #expect(view.caretView.frame.minY == bottom - 2)
+        view.scrollByPoints(4)
+        #expect(view.bottomMarginHeight == 0)
+        #expect(view.caretView.superview === view)
+        view.scrollByPoints(height * 2)
+        #expect(view.caretView.superview == nil)
+    }
+
     @Test func clampsAndResetsOnProgrammaticNavigation() {
         let view = makeView()
         view.scrollByPoints(1_000_000)
