@@ -203,6 +203,36 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     private var findBarOptions: SearchOptions = SearchOptions()
     var debug: TerminalDebugView?
     var pendingDisplay: Bool = false
+
+    /// Core Graphics draw completion, before the window compositor presents it.
+    @objc public var didDrawTerminal: (() -> Void)?
+
+    // CADisplayLink retains its target. A weak proxy lets an idle view disappear.
+    private final class FrameTarget: NSObject {
+        weak var view: TerminalView?
+        @MainActor @objc func tick(_ link: CADisplayLink) {
+            link.isPaused = true
+            guard let view, view.pendingDisplay else { return }
+            view.updateDisplay()
+        }
+    }
+    private var frameLink: CADisplayLink?
+
+    func scheduleDisplayFrame() {
+        guard pendingDisplay else { return }
+        guard let window, window.occlusionState.contains(.visible), !isHiddenOrHasHiddenAncestor else {
+            updateDisplay()
+            return
+        }
+        if frameLink == nil {
+            let target = FrameTarget()
+            target.view = self
+            let link = displayLink(target: target, selector: #selector(FrameTarget.tick(_:)))
+            link.add(to: .main, forMode: .common)
+            frameLink = link
+        }
+        frameLink?.isPaused = false
+    }
     var textBlinkVisible = true
     var textBlinkTimer: Timer?
     var textBlinkObservers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -779,6 +809,9 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
 
     open override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        frameLink?.invalidate()
+        frameLink = nil
+        if pendingDisplay { scheduleDisplayFrame() }
         startWindowMouseMovedFallback()
         updateTextBlinkLifecycle()
 #if canImport(MetalKit)
@@ -813,6 +846,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     var becomeKeyObserver, resignKeyObserver: NSObjectProtocol?
     
     deinit {
+        frameLink?.invalidate()
         stopWindowMouseMovedFallback()
 #if canImport(MetalKit)
         for observer in metalWindowRecoveryObservers {
@@ -1247,6 +1281,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             return
         }
         drawTerminalContents (dirtyRect: dirtyRect, context: currentContext, bufferOffset: terminal.displayBuffer.yDisp)
+        didDrawTerminal?()
     }
     
     public override func cursorUpdate(with event: NSEvent)
@@ -2492,7 +2527,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     open func characterIndex(for point: NSPoint) -> Int {
         let local = convert(point, from: nil)
         let col = Int(local.x / cellDimension.width)
-        let row = Int((bounds.height - local.y) / cellDimension.height)
+        let row = Int((bounds.height - local.y + scrollInset) / cellDimension.height)
         return row * terminal.cols + col
     }
     
@@ -2770,7 +2805,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         }
         let displayBuffer = terminal.displayBuffer
         let col = Int (point.x / cellDimension.width)
-        let row = Int ((frame.height-point.y) / cellDimension.height)
+        let row = Int ((frame.height-point.y + scrollInset) / cellDimension.height)
         var colValue = min (max (0, col), terminal.cols-1)
         let bufferRow = row + displayBuffer.yDisp
         let maxRow = max (0, displayBuffer.lines.count - 1)
@@ -3172,6 +3207,35 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     /// Leftover fractional trackpad scroll (in points) carried between events so
     /// sub-cell precise deltas accumulate instead of being dropped.
     private var scrollAccumulator: CGFloat = 0
+    var fractionalScroll: CGFloat = 0
+    var scrollInset: CGFloat {
+        guard fractionalScroll > 0, !terminal.isDisplayBufferAlternate,
+              !useMetalRenderer, terminal.displayBuffer.yDisp < terminal.displayBuffer.yBase else { return 0 }
+        return min(fractionalScroll, cellDimension.height)
+    }
+
+    // yDisp is the first partially visible row. Keep the sub-row remainder
+    // separately so reversing momentum never has to spend a whole line first.
+    func scrollByPoints(_ delta: CGFloat) {
+        let buffer = terminal.displayBuffer
+        let height = cellDimension.height
+        let limit = CGFloat(max(0, buffer.lines.count - buffer.rows)) * height
+        let position = CGFloat(buffer.yDisp) * height + scrollInset
+        let target = min(limit, max(0, position - delta))
+        guard position != target else { return }
+        let row = Int(floor(target / height))
+        fractionalScroll = target - CGFloat(row) * height
+        if row != buffer.yDisp {
+            terminal.setViewYDisp(row)
+            userScrolling = row < buffer.lines.count - buffer.rows
+            terminal.userScrolling = userScrolling
+            accessibility.invalidate()
+            terminalDelegate?.scrolled(source: self, position: scrollPosition)
+            updateScroller()
+        }
+        updateCursorPosition()
+        needsDisplay = true
+    }
 
     /// Multiplier applied to wheel/trackpad scroll deltas. `1.0` scrolls at the
     /// system's native rate; values below `1.0` slow scrolling down, above speed
@@ -3214,6 +3278,16 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         // jumped a full page on fast flicks — the cause of the visible line
         // "skipping" during fast scrolls. `scrollSensitivity` scales the delta.
         let scaledDelta = event.scrollingDeltaY * scrollSensitivity
+        if event.hasPreciseScrollingDeltas && !reportsMouse && !terminal.isDisplayBufferAlternate && !useMetalRenderer {
+            scrollAccumulator = 0
+            scrollByPoints(scaledDelta)
+            return
+        }
+        if fractionalScroll != 0 {
+            fractionalScroll = 0
+            updateCursorPosition()
+            needsDisplay = true
+        }
         let lines: Int
         if event.hasPreciseScrollingDeltas {
             scrollAccumulator += scaledDelta

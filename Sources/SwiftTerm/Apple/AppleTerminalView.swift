@@ -1791,7 +1791,7 @@ extension TerminalView {
         #else
         // On Mac, we are drawing the terminal buffer
         let cellHeight = cellDimension.height
-        let boundsMaxY = bounds.maxY
+        let boundsMaxY = bounds.maxY + scrollInset
         let firstRow = displayBuffer.yDisp+Int ((boundsMaxY-dirtyRect.maxY)/cellHeight)
         let lastRow = displayBuffer.yDisp+Int((boundsMaxY-dirtyRect.minY)/cellHeight)
         #endif
@@ -1813,6 +1813,9 @@ extension TerminalView {
         // scroll region, line insert/delete) otherwise keeps stale glyphs/backgrounds.
         // Clear to transparent — not fill — so a translucent background is preserved.
         context.clear(dirtyRect)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.translateBy(x: 0, y: scrollInset)
         #endif
 
         for row in firstRow...lastRow {
@@ -2518,7 +2521,7 @@ extension TerminalView {
         let lineOrigin = CGPoint(x: 0, y: offset)
         #else
         let offset = (cellDimension.height * (CGFloat(buffer.y-(buffer.yDisp-buffer.yBase)+1)))
-        let lineOrigin = CGPoint(x: 0, y: frame.height - offset)
+        let lineOrigin = CGPoint(x: 0, y: frame.height - offset + scrollInset)
         #endif
         let charUnderCursor = buffer.lines [vy][buffer.x]
         // Span the caret across the full character so a block cursor covers a
@@ -2563,6 +2566,10 @@ extension TerminalView {
         }
         // throttle
         if !pendingDisplay {
+            #if os(macOS)
+            pendingDisplay = true
+            DispatchQueue.main.async { [weak self] in self?.scheduleDisplayFrame() }
+            #else
             let fps60 = 16670000
             // let fps30 = 16670000*2
             let fpsDelay = fps60
@@ -2570,6 +2577,7 @@ extension TerminalView {
             DispatchQueue.main.asyncAfter(
                 deadline: DispatchTime (uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds + UInt64 (fpsDelay)),
                 execute: updateDisplay)
+            #endif
         } else {
         }
     }
@@ -2717,6 +2725,12 @@ extension TerminalView {
         let targetRow = max(0, min(row, maxScrollback))
 #if os(iOS) || os(visionOS)
         resetManualScrollOffsetWithinRow()
+#elseif os(macOS)
+        if fractionalScroll != 0 {
+            fractionalScroll = 0
+            updateCursorPosition()
+            needsDisplay = true
+        }
 #endif
         updateUserScrollingState(for: targetRow, in: displayBuffer)
 
