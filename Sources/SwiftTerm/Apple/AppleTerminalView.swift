@@ -1791,7 +1791,7 @@ extension TerminalView {
         #else
         // On Mac, we are drawing the terminal buffer
         let cellHeight = cellDimension.height
-        let boundsMaxY = bounds.maxY
+        let boundsMaxY = bounds.maxY + scrollInset
         let firstRow = displayBuffer.yDisp+Int ((boundsMaxY-dirtyRect.maxY)/cellHeight)
         let lastRow = displayBuffer.yDisp+Int((boundsMaxY-dirtyRect.minY)/cellHeight)
         #endif
@@ -1813,6 +1813,8 @@ extension TerminalView {
         // scroll region, line insert/delete) otherwise keeps stale glyphs/backgrounds.
         // Clear to transparent — not fill — so a translucent background is preserved.
         context.clear(dirtyRect)
+        context.saveGState()
+        context.translateBy(x: 0, y: scrollInset)
         #endif
 
         for row in firstRow...lastRow {
@@ -2232,8 +2234,8 @@ extension TerminalView {
         }
         
 #if os(macOS)
-        // Fills gaps at the end with the default terminal background
-        let box = CGRect (x: 0, y: 0, width: bounds.width, height: bounds.height.truncatingRemainder(dividingBy: cellHeight))
+        context.restoreGState()
+        let box = CGRect(x: 0, y: 0, width: bounds.width, height: bottomMarginHeight)
         if dirtyRect.intersects(box) {
             effectiveNativeBackgroundColor.setFill()
             context.fill ([box])
@@ -2496,6 +2498,17 @@ extension TerminalView {
     }
     #endif
 
+    #if os(macOS)
+    var bottomMarginHeight: CGFloat {
+        let height = cellDimension.height
+        guard scrollInset > 0 else { return bounds.height.truncatingRemainder(dividingBy: height) }
+        // A partially visible row can cover some or all of the usual bottom gap.
+        let buffer = terminal.displayBuffer
+        let rows = buffer.lines.count - buffer.yDisp
+        return max(0, bounds.height + scrollInset - CGFloat(rows) * height)
+    }
+    #endif
+
     func updateCursorPosition()
     {
         guard let caretView else { return }
@@ -2504,7 +2517,14 @@ extension TerminalView {
         let buffer = terminal.displayBuffer
         let vy = buffer.yBase + buffer.y
         
-        if vy >= buffer.yDisp + buffer.rows {
+        #if os(macOS)
+        let top = frame.height + scrollInset - CGFloat(vy - buffer.yDisp) * cellDimension.height
+        let visible = top > 0 && top - cellDimension.height < bounds.height &&
+            (scrollInset > 0 || vy < buffer.yDisp + buffer.rows)
+        #else
+        let visible = vy < buffer.yDisp + buffer.rows
+        #endif
+        if !visible {
             caretView.removeFromSuperview()
             return
         } else if terminal.cursorHidden == false && caretView.superview != self {
@@ -2518,7 +2538,7 @@ extension TerminalView {
         let lineOrigin = CGPoint(x: 0, y: offset)
         #else
         let offset = (cellDimension.height * (CGFloat(buffer.y-(buffer.yDisp-buffer.yBase)+1)))
-        let lineOrigin = CGPoint(x: 0, y: frame.height - offset)
+        let lineOrigin = CGPoint(x: 0, y: frame.height - offset + scrollInset)
         #endif
         let charUnderCursor = buffer.lines [vy][buffer.x]
         // Span the caret across the full character so a block cursor covers a
@@ -2563,6 +2583,10 @@ extension TerminalView {
         }
         // throttle
         if !pendingDisplay {
+            #if os(macOS)
+            pendingDisplay = true
+            DispatchQueue.main.async { [weak self] in self?.scheduleDisplayFrame() }
+            #else
             let fps60 = 16670000
             // let fps30 = 16670000*2
             let fpsDelay = fps60
@@ -2570,6 +2594,7 @@ extension TerminalView {
             DispatchQueue.main.asyncAfter(
                 deadline: DispatchTime (uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds + UInt64 (fpsDelay)),
                 execute: updateDisplay)
+            #endif
         } else {
         }
     }
@@ -2717,6 +2742,12 @@ extension TerminalView {
         let targetRow = max(0, min(row, maxScrollback))
 #if os(iOS) || os(visionOS)
         resetManualScrollOffsetWithinRow()
+#elseif os(macOS)
+        if fractionalScroll != 0 {
+            fractionalScroll = 0
+            updateCursorPosition()
+            needsDisplay = true
+        }
 #endif
         updateUserScrollingState(for: targetRow, in: displayBuffer)
 
